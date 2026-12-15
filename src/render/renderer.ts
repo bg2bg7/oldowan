@@ -1,8 +1,10 @@
 /**
- * Crisp HTML5 Canvas 2D renderer for 32x32 top-down oblique pixel art + RTS minimap.
+ * Crisp HTML5 Canvas 2D renderer for 32x32 top-down oblique pixel art.
+ * Supports sub-pixel smooth movement, stride bob, carried-item badges,
+ * ground items, blueprint material progress, and renewable bush states.
  */
 import { MapData, TerrainType, ResourceType } from "../sim/mapgen";
-import { Simulation, WorkZoneType, BuildingType } from "../sim/world";
+import { Simulation, BuildingType, isBlueprintReady, CarryKind } from "../sim/world";
 import { SpriteStore } from "./sprites";
 
 export interface Camera {
@@ -44,21 +46,23 @@ const RESOURCE_SPRITE: Partial<Record<ResourceType, string>> = {
   [ResourceType.Carcass]: "prop_carcass",
 };
 
-const ZONE_COLOR: Record<WorkZoneType, string> = {
-  forage: "rgba(92, 214, 108, 0.32)",
-  wood: "rgba(219, 152, 64, 0.30)",
-  flint: "rgba(148, 178, 212, 0.32)",
-  hunt: "rgba(224, 78, 78, 0.32)",
-  water: "rgba(74, 198, 224, 0.32)",
-};
-
 const BUILDING_SPRITE: Record<BuildingType, string> = {
   hearth: "bldg_hearth_lit",
-  windbreak: "bldg_windbreak",
-  hut: "bldg_hut",
-  storage_pit: "bldg_storage_pit",
-  drying_rack: "bldg_drying_rack",
   knapping_spot: "bldg_knapping_spot",
+  lean_to: "bldg_windbreak",
+  brush_shelter: "bldg_windbreak",
+  drying_rack: "bldg_drying_rack",
+  hide_tent: "bldg_hut",
+  food_pit: "bldg_storage_pit",
+};
+
+const CARRY_COLOR: Record<Exclude<CarryKind, null>, string> = {
+  berries: "#d94e7a",
+  meat: "#d64545",
+  twigs: "#9e6b3b",
+  grass: "#9bbf52",
+  flint: "#9ab0c7",
+  hide: "#c99b6d",
 };
 
 export function screenToTile(
@@ -82,6 +86,7 @@ export function renderMapWorld(
   sim: Simulation | null,
   alpha: number,
   selectedHominidId: number | null,
+  selectedBuildingId: number | null,
   hoverTile: [number, number] | null,
   hoverRadius = 1
 ): void {
@@ -102,14 +107,17 @@ export function renderMapWorld(
   const minY = Math.max(0, Math.floor(cam.y - halfH / tilePx) - 1);
   const maxY = Math.min(map.height - 1, Math.ceil(cam.y + halfH / tilePx) + 1);
 
-  const toScreenX = (tx: number) => Math.floor(halfW + (tx - cam.x) * tilePx);
-  const toScreenY = (ty: number) => Math.floor(halfH + (ty - cam.y) * tilePx);
+  const toScreenTileX = (tx: number) => Math.floor(halfW + (tx - cam.x) * tilePx);
+  const toScreenTileY = (ty: number) => Math.floor(halfH + (ty - cam.y) * tilePx);
+  // Sub-pixel continuous projection for smooth moving entities
+  const toScreenFloatX = (tx: number) => halfW + (tx - cam.x) * tilePx;
+  const toScreenFloatY = (ty: number) => halfH + (ty - cam.y) * tilePx;
 
   // 1. Terrain & Props
   for (let ty = minY; ty <= maxY; ty++) {
-    const sy = toScreenY(ty);
+    const sy = toScreenTileY(ty);
     for (let tx = minX; tx <= maxX; tx++) {
-      const sx = toScreenX(tx);
+      const sx = toScreenTileX(tx);
       const idx = ty * map.width + tx;
       const t = map.terrain[idx] as TerrainType;
       sprites.draw(ctx, TERRAIN_SPRITE[t] ?? "terrain_savanna", sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
@@ -117,66 +125,112 @@ export function renderMapWorld(
       const r = map.resources[idx] as ResourceType;
       const rName = RESOURCE_SPRITE[r];
       if (rName) {
-        sprites.draw(ctx, rName, sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+        const amt = map.resourceAmounts[idx] ?? 0;
+        const dormantBush = r === ResourceType.BerryBush && amt <= 0;
+        if (dormantBush) {
+          ctx.save();
+          ctx.globalAlpha = 0.55;
+          sprites.draw(ctx, rName, sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+          ctx.restore();
+        } else {
+          sprites.draw(ctx, rName, sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+        }
       }
     }
   }
 
   // Editor start marker
   if (!sim) {
-    const sx = toScreenX(map.startX);
-    const sy = toScreenY(map.startY);
+    const sx = toScreenTileX(map.startX);
+    const sy = toScreenTileY(map.startY);
     ctx.strokeStyle = "#ffd166";
     ctx.lineWidth = 2;
     ctx.strokeRect(sx + 2, sy + 2, tilePx - 4, tilePx - 4);
   }
 
-  // 2. Simulation overlays: work zones, buildings, wildlife, hominids
+  // 2. Simulation overlays: buildings, ground items, wildlife, hominids
   if (sim) {
-    // Work zones
-    for (const z of sim.zones) {
-      const cx = toScreenX(z.x + 0.5);
-      const cy = toScreenY(z.y + 0.5);
-      const rad = z.radius * tilePx;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-      ctx.fillStyle = ZONE_COLOR[z.type];
-      ctx.fill();
-      ctx.setLineDash([6, 4]);
-      ctx.strokeStyle = "rgba(255,255,255,0.5)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Buildings
+    // Buildings & blueprints
     for (const b of sim.buildings) {
-      const sx = toScreenX(b.x);
-      const sy = toScreenY(b.y);
+      const sx = toScreenTileX(b.x);
+      const sy = toScreenTileY(b.y);
       const sp =
         b.type === "hearth" && b.fuel <= 0
           ? "bldg_hearth_unlit"
           : BUILDING_SPRITE[b.type];
       ctx.save();
-      if (!b.built) ctx.globalAlpha = 0.55;
+      if (!b.built) ctx.globalAlpha = 0.48;
       sprites.draw(ctx, sp, sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
       ctx.restore();
 
+      if (b.id === selectedBuildingId) {
+        ctx.strokeStyle = "#f4d35e";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(sx + 1, sy + 1, tilePx - 2, tilePx - 2);
+      }
+
       if (!b.built) {
+        // Dashed blueprint outline
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = isBlueprintReady(b) ? "#8de08d" : "#f2bc57";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(sx + 1, sy + 1, tilePx - 2, tilePx - 2);
+        ctx.restore();
+
+        // Compute delivery or build bar
+        let reqTotal = 0;
+        let delTotal = 0;
+        for (const [mat, req] of Object.entries(b.required)) {
+          reqTotal += req ?? 0;
+          delTotal += b.delivered[mat as keyof typeof b.delivered] ?? 0;
+        }
+        const ready = isBlueprintReady(b);
+        const pct = ready ? b.progress / 100 : reqTotal > 0 ? delTotal / reqTotal : 0;
+
         ctx.fillStyle = "#1b1815";
-        ctx.fillRect(sx + 2, sy - 5, tilePx - 4, 4);
-        ctx.fillStyle = "#e8b954";
-        ctx.fillRect(sx + 2, sy - 5, ((tilePx - 4) * b.progress) / 100, 4);
+        ctx.fillRect(sx + 2, sy - 6, tilePx - 4, 4);
+        ctx.fillStyle = ready ? "#72c972" : "#e8b954";
+        ctx.fillRect(sx + 2, sy - 6, (tilePx - 4) * Math.max(0, Math.min(1, pct)), 4);
       }
     }
 
-    // Wildlife
+    // Ground items (meat, hides, tools)
+    for (const g of sim.groundItems) {
+      const gx = toScreenFloatX(g.x);
+      const gy = toScreenFloatY(g.y);
+      if (g.kind === "meat") {
+        sprites.draw(ctx, "prop_carcass", gx, gy, Math.ceil(tilePx * 0.72), Math.ceil(tilePx * 0.72));
+      } else {
+        const cx = gx + tilePx * 0.5;
+        const cy = gy + tilePx * 0.55;
+        ctx.save();
+        ctx.fillStyle =
+          g.kind === "hide" || g.kind === "hide_wrap"
+            ? "#c99b6d"
+            : g.kind === "grass_wrap"
+            ? "#9ab858"
+            : g.kind === "fur_parka"
+            ? "#e6d8c5"
+            : g.kind === "spear"
+            ? "#d99b38"
+            : "#a7b8c9";
+        ctx.strokeStyle = "#1a1512";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(3.5, tilePx * 0.16), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Wildlife (smooth continuous float interpolation)
     for (const wl of sim.wildlife) {
       const ix = wl.prevX + (wl.x - wl.prevX) * alpha;
       const iy = wl.prevY + (wl.y - wl.prevY) * alpha;
-      const sx = toScreenX(ix);
-      const sy = toScreenY(iy);
+      const sx = toScreenFloatX(ix) - tilePx * 0.5;
+      const sy = toScreenFloatY(iy) - tilePx * 0.5;
       const sp =
         wl.species === "gazelle"
           ? "animal_gazelle"
@@ -186,30 +240,117 @@ export function renderMapWorld(
       sprites.draw(ctx, sp, sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
     }
 
-    // Hominids (composable layered 32x32 sprites)
+    // Hominids (composable layered sprites with smooth sub-pixel interpolation & stride bob)
     for (const hm of sim.hominids) {
       const ix = hm.prevX + (hm.x - hm.prevX) * alpha;
       const iy = hm.prevY + (hm.y - hm.prevY) * alpha;
-      const sx = toScreenX(ix);
-      const sy = toScreenY(iy);
+      const moving = Math.hypot(hm.x - hm.prevX, hm.y - hm.prevY) > 0.005;
+      const bob = moving ? Math.abs(Math.sin(hm.stridePhase)) * tilePx * 0.08 : 0;
+      const scale = hm.lifeStage === "child" ? 0.76 : 1.0;
+      const drawSize = tilePx * scale;
+      const sx = toScreenFloatX(ix) + (tilePx - drawSize) * 0.5;
+      const sy = toScreenFloatY(iy) + (tilePx - drawSize) * 0.85 - bob;
 
       if (hm.id === selectedHominidId) {
         ctx.strokeStyle = "#f4d35e";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.ellipse(sx + tilePx / 2, sy + tilePx * 0.82, tilePx * 0.34, tilePx * 0.16, 0, 0, Math.PI * 2);
+        ctx.ellipse(
+          sx + drawSize / 2,
+          sy + drawSize * 0.86 + bob,
+          drawSize * 0.36,
+          drawSize * 0.16,
+          0,
+          0,
+          Math.PI * 2
+        );
         ctx.stroke();
       }
 
-      sprites.draw(ctx, "hominid_body", sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
-      if (hm.hasHide) {
-        sprites.draw(ctx, "hominid_hide", sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+      sprites.draw(ctx, "hominid_body", sx, sy, drawSize, drawSize);
+      if (hm.clothing === "grass_wrap") {
+        // Woven grass cloak draped across torso
+        ctx.save();
+        ctx.fillStyle = "rgba(154, 184, 88, 0.9)";
+        ctx.fillRect(sx + drawSize * 0.31, sy + drawSize * 0.44, drawSize * 0.38, drawSize * 0.28);
+        ctx.strokeStyle = "#5b6e2d";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx + drawSize * 0.31, sy + drawSize * 0.44, drawSize * 0.38, drawSize * 0.28);
+        ctx.restore();
+      } else if (hm.clothing === "hide_wrap") {
+        sprites.draw(ctx, "hominid_hide", sx, sy, drawSize, drawSize);
+      } else if (hm.clothing === "fur_parka") {
+        sprites.draw(ctx, "hominid_hide", sx, sy, drawSize, drawSize);
+        // Pale fur collar & trim
+        ctx.save();
+        ctx.fillStyle = "rgba(235, 224, 206, 0.92)";
+        ctx.fillRect(sx + drawSize * 0.3, sy + drawSize * 0.37, drawSize * 0.4, drawSize * 0.1);
+        ctx.fillRect(sx + drawSize * 0.29, sy + drawSize * 0.67, drawSize * 0.42, drawSize * 0.08);
+        ctx.restore();
       }
       if (hm.tool === "spear") {
-        sprites.draw(ctx, "hominid_tool_spear", sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+        sprites.draw(ctx, "hominid_tool_spear", sx, sy, drawSize, drawSize);
       } else if (hm.tool === "handaxe" || hm.tool === "chopper") {
-        sprites.draw(ctx, "hominid_tool_handaxe", sx, sy, Math.ceil(tilePx), Math.ceil(tilePx));
+        sprites.draw(ctx, "hominid_tool_handaxe", sx, sy, drawSize, drawSize);
       }
+
+      // Carried bundle indicator
+      if (hm.carrying.kind) {
+        ctx.save();
+        ctx.fillStyle = CARRY_COLOR[hm.carrying.kind];
+        ctx.strokeStyle = "#181411";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(sx + drawSize * 0.76, sy + drawSize * 0.42, Math.max(3, drawSize * 0.14), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Weather atmospheric tint & animated precipitation
+    const weather = sim.weather;
+    const tAnim = (sim.tickCount + alpha) * 0.1;
+    if (weather === "overcast") {
+      ctx.fillStyle = "rgba(32, 38, 46, 0.12)";
+      ctx.fillRect(0, 0, w, h);
+    } else if (weather === "heatwave") {
+      ctx.fillStyle = "rgba(255, 172, 66, 0.12)";
+      ctx.fillRect(0, 0, w, h);
+    } else if (weather === "rain" || weather === "storm") {
+      const heavy = weather === "storm";
+      ctx.fillStyle = heavy ? "rgba(18, 28, 44, 0.26)" : "rgba(24, 36, 52, 0.16)";
+      ctx.fillRect(0, 0, w, h);
+      const count = heavy ? 130 : 70;
+      ctx.save();
+      ctx.strokeStyle = heavy ? "rgba(185, 212, 240, 0.48)" : "rgba(175, 205, 235, 0.34)";
+      ctx.lineWidth = heavy ? 1.4 : 1;
+      ctx.beginPath();
+      for (let i = 0; i < count; i++) {
+        const seed = i * 97.31;
+        const rx = ((seed * 13.7 + tAnim * (heavy ? 240 : 140)) % (w + 40)) - 20;
+        const ry = ((seed * 29.3 + tAnim * (heavy ? 520 : 380)) % (h + 40)) - 20;
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - (heavy ? 7 : 4), ry + (heavy ? 18 : 12));
+      }
+      ctx.stroke();
+      ctx.restore();
+    } else if (weather === "snow" || weather === "blizzard") {
+      const heavy = weather === "blizzard";
+      ctx.fillStyle = heavy ? "rgba(205, 222, 240, 0.24)" : "rgba(205, 220, 238, 0.10)";
+      ctx.fillRect(0, 0, w, h);
+      const count = heavy ? 140 : 65;
+      ctx.save();
+      ctx.fillStyle = heavy ? "rgba(245, 250, 255, 0.78)" : "rgba(240, 248, 255, 0.62)";
+      for (let i = 0; i < count; i++) {
+        const seed = i * 71.17;
+        const drift = Math.sin(tAnim * 1.4 + seed) * (heavy ? 28 : 14);
+        const rx = (((seed * 19.1 + tAnim * (heavy ? 190 : 35) + drift) % (w + 20)) + (w + 20)) % (w + 20) - 10;
+        const ry = ((seed * 31.7 + tAnim * (heavy ? 150 : 75)) % (h + 20)) - 10;
+        const r = heavy ? 2.2 : 1.7;
+        ctx.fillRect(rx, ry, r, r);
+      }
+      ctx.restore();
     }
 
     // Diurnal night tint + warm hearth glow
@@ -226,8 +367,8 @@ export function renderMapWorld(
 
       for (const b of sim.buildings) {
         if (b.type === "hearth" && b.built && b.fuel > 0) {
-          const cx = toScreenX(b.x + 0.5);
-          const cy = toScreenY(b.y + 0.5);
+          const cx = toScreenFloatX(b.x + 0.5);
+          const cy = toScreenFloatY(b.y + 0.5);
           const grad = ctx.createRadialGradient(cx, cy, tilePx * 0.3, cx, cy, tilePx * 5);
           grad.addColorStop(0, "rgba(255, 160, 50, 0.32)");
           grad.addColorStop(1, "rgba(255, 120, 20, 0)");
@@ -247,10 +388,10 @@ export function renderMapWorld(
       ctx.strokeStyle = "rgba(255, 232, 150, 0.85)";
       ctx.lineWidth = 2;
       if (hoverRadius <= 1) {
-        ctx.strokeRect(toScreenX(hx), toScreenY(hy), tilePx, tilePx);
+        ctx.strokeRect(toScreenTileX(hx), toScreenTileY(hy), tilePx, tilePx);
       } else {
         ctx.beginPath();
-        ctx.arc(toScreenX(hx + 0.5), toScreenY(hy + 0.5), hoverRadius * tilePx, 0, Math.PI * 2);
+        ctx.arc(toScreenFloatX(hx + 0.5), toScreenFloatY(hy + 0.5), hoverRadius * tilePx, 0, Math.PI * 2);
         ctx.stroke();
       }
     }

@@ -5,7 +5,7 @@ import type { SerializedSimulation } from "./sim/world";
 
 const DB_NAME = "oldowan_db";
 const STORE_NAME = "kv";
-const AUTOSAVE_KEY = "autosave_v1";
+const AUTOSAVE_KEY = "autosave_v2";
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {

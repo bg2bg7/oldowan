@@ -9,6 +9,7 @@ export type TechId =
   | "windbreaks"
   | "fire_hardened_spears"
   | "hide_scraping"
+  | "stitched_furs"
   | "cooking"
   | "food_drying"
   | "huts_and_pits"
@@ -31,8 +32,8 @@ export const TECH_TREE: readonly TechNode[] = [
     name: "Oldowan Flakes",
     cost: 0,
     prerequisites: [],
-    summary: "Basic chipped stone flakes for butchering and cutting branches.",
-    unlocks: ["Knapping Spot", "Pebble Chopper"],
+    summary: "Basic chipped stone flakes for butchering, stripping bark, and weaving grass cloaks.",
+    unlocks: ["Knapping Spot", "Twig & Grass Lean-To", "Woven Grass Cloak", "Pebble Chopper"],
     tier: 0,
   },
   {
@@ -40,7 +41,7 @@ export const TECH_TREE: readonly TechNode[] = [
     name: "Acheulean Handaxes",
     cost: 25,
     prerequisites: ["oldowan_flakes"],
-    summary: "Bifacial teardrop handaxes: +40% woodcutting, butchering, and gathering speed.",
+    summary: "Bifacial teardrop handaxes: +40% gathering, butchering, and building speed.",
     unlocks: ["Acheulean Handaxe"],
     capstone: true,
     tier: 1,
@@ -50,18 +51,18 @@ export const TECH_TREE: readonly TechNode[] = [
     name: "Fire Harnessing",
     cost: 25,
     prerequisites: ["oldowan_flakes"],
-    summary: "Tend camp hearths to ward off nocturnal predators and survive cold nights.",
+    summary: "Tend camp hearths with deadwood and twigs to ward off nocturnal predators and cold.",
     unlocks: ["Camp Hearth"],
     capstone: true,
     tier: 1,
   },
   {
     id: "windbreaks",
-    name: "Windbreaks & Lean-Tos",
+    name: "Woven Brush Shelters",
     cost: 20,
     prerequisites: ["oldowan_flakes"],
-    summary: "Simple branch-and-brush shelters that cut warmth loss during rest.",
-    unlocks: ["Windbreak"],
+    summary: "Interlaced branches and woven grass shelters that hold warmth for a small family.",
+    unlocks: ["Brush Shelter"],
     tier: 1,
   },
   {
@@ -79,9 +80,18 @@ export const TECH_TREE: readonly TechNode[] = [
     name: "Hide Scraping & Wraps",
     cost: 35,
     prerequisites: ["acheulean_handaxes"],
-    summary: "Process animal hides into warm body wraps for cold nights and highlands.",
-    unlocks: ["Hide Wrap"],
+    summary: "Process animal hides into warm body wraps (+9°C insulation, rain shedding).",
+    unlocks: ["Scraped Hide Wrap"],
     tier: 2,
+  },
+  {
+    id: "stitched_furs",
+    name: "Awls & Fitted Fur Parkas",
+    cost: 45,
+    prerequisites: ["hide_scraping"],
+    summary: "Pierce and lace pelts into fitted fur parkas (+16°C insulation) for blizzards and arctic cold.",
+    unlocks: ["Fitted Fur Parka"],
+    tier: 3,
   },
   {
     id: "cooking",
@@ -104,11 +114,11 @@ export const TECH_TREE: readonly TechNode[] = [
   },
   {
     id: "huts_and_pits",
-    name: "Huts & Storage Pits",
+    name: "Hide Tents & Food Pits",
     cost: 55,
     prerequisites: ["windbreaks", "hide_scraping"],
-    summary: "Domed branch-and-hide huts plus earth storage pits that triple food shelf life.",
-    unlocks: ["Domed Hut", "Storage Pit"],
+    summary: "Hide-draped frame tents for harsh climates plus earth food pits that triple shelf life.",
+    unlocks: ["Hide Tent", "Food Pit"],
     capstone: true,
     tier: 3,
   },

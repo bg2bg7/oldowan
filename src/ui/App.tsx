@@ -24,10 +24,18 @@ import {
   Simulation,
   TICKS_PER_SEC,
   BUILDING_DEFS,
+  CLOTHING_DEFS,
+  WEATHER_DEFS,
+  WeatherType,
   BuildingType,
-  WorkZoneType,
-  JobCategory,
+  JOB_TYPES,
+  JOB_LABELS,
+  JobType,
+  MaterialType,
+  ResidenceRule,
   SerializedSimulation,
+  isBlueprintReady,
+  defaultJobsFor,
 } from "../sim/world";
 import { TECH_TREE, CAPSTONE_TECHS, canUnlockTech } from "../sim/tech";
 import { SpriteStore } from "../render/sprites";
@@ -35,12 +43,15 @@ import { Camera, renderMapWorld, renderMinimap, screenToTile } from "../render/r
 import { saveAutosave, loadAutosave, downloadJson, pickJsonFile } from "../storage";
 
 type Screen = "setup" | "game" | "editor";
-type CommandTab = "build" | "zones" | "limits";
 type ActiveTool =
   | { kind: "select" }
-  | { kind: "build"; building: BuildingType }
-  | { kind: "zone"; zone: WorkZoneType }
-  | { kind: "erase_zone" };
+  | { kind: "build"; building: BuildingType };
+
+type Selection =
+  | { kind: "none" }
+  | { kind: "hominid"; id: number }
+  | { kind: "building"; id: number }
+  | { kind: "tile"; x: number; y: number };
 
 type EditorBrush =
   | { kind: "terrain"; value: TerrainType; label: string }
@@ -64,25 +75,44 @@ const EDITOR_BRUSHES: EditorBrush[] = [
   { kind: "start", label: "Camp Start" },
 ];
 
+const MAT_LABELS: Record<MaterialType, string> = {
+  twigs: "twigs",
+  grass: "grass",
+  flint: "flint",
+  hide: "hide",
+};
+
+const WEATHER_ICON: Record<WeatherType, string> = {
+  clear: "☀️",
+  overcast: "☁️",
+  rain: "🌧️",
+  storm: "⛈️",
+  snow: "❄️",
+  blizzard: "🌨️",
+  heatwave: "🔥",
+};
+
 export function App({ sprites }: { sprites: SpriteStore }) {
   const [screen, setScreen] = useState<Screen>("setup");
   const [genome, setGenome] = useState<SubspeciesGenome>(() => createHomoErectusPreset());
+  const [residenceRule, setResidenceRule] = useState<ResidenceRule>("patrilocal");
   const [selectedPresetKey, setSelectedPresetKey] = useState<string>("olduvai_gorge");
   const [customMap, setCustomMap] = useState<MapData | null>(null);
   const [hasAutosave, setHasAutosave] = useState(false);
 
   // Simulation state refs for 60fps loop
   const simRef = useRef<Simulation | null>(null);
-  const camRef = useRef<Camera>({ x: 32, y: 32, zoom: 1.25 });
+  const camRef = useRef<Camera>({ x: 32, y: 32, zoom: 1.35 });
   const speedRef = useRef<number>(1);
   const [speed, setSpeed] = useState<number>(1);
   const [, setHudTick] = useState(0);
 
   // Game HUD UI state
-  const [commandTab, setCommandTab] = useState<CommandTab>("build");
   const [activeTool, setActiveTool] = useState<ActiveTool>({ kind: "select" });
-  const [selectedHominidId, setSelectedHominidId] = useState<number | null>(null);
-  const [modal, setModal] = useState<"none" | "tech" | "jobs">("none");
+  const [buildMenuOpen, setBuildMenuOpen] = useState(false);
+  const [showMinimap, setShowMinimap] = useState(true);
+  const [selection, setSelection] = useState<Selection>({ kind: "none" });
+  const [modal, setModal] = useState<"none" | "tech" | "jobs" | "families">("none");
 
   // Map Editor state
   const [editorParams, setEditorParams] = useState<MapGenParams>(() =>
@@ -105,31 +135,43 @@ export function App({ sprites }: { sprites: SpriteStore }) {
   const paintingEditorRef = useRef(false);
 
   useEffect(() => {
-    loadAutosave().then((saved) => setHasAutosave(Boolean(saved)));
+    loadAutosave().then((saved) => setHasAutosave(Boolean(saved && saved.version === 2)));
   }, []);
 
   // Start a new simulation
   const launchGame = (mapData: MapData) => {
-    const sim = new Simulation(mapData, genome, true);
+    const sim = new Simulation(mapData, genome, true, residenceRule);
     simRef.current = sim;
     camRef.current = { x: mapData.startX, y: mapData.startY, zoom: 1.4 };
     speedRef.current = 1;
     setSpeed(1);
-    setSelectedHominidId(sim.hominids[0]?.id ?? null);
+    setSelection(sim.hominids[0] ? { kind: "hominid", id: sim.hominids[0].id } : { kind: "none" });
     setActiveTool({ kind: "select" });
+    setBuildMenuOpen(false);
     setModal("none");
     setScreen("game");
   };
 
   const resumeAutosave = async () => {
     const saved = await loadAutosave();
-    if (!saved) return;
+    if (!saved || saved.version !== 2) return;
     const sim = Simulation.deserialize(saved);
     simRef.current = sim;
     camRef.current = { x: sim.map.startX, y: sim.map.startY, zoom: 1.4 };
     speedRef.current = 1;
     setSpeed(1);
+    setSelection({ kind: "none" });
     setScreen("game");
+  };
+
+  const focusHominid = (id: number) => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const h = sim.hominids.find((m) => m.id === id);
+    if (!h) return;
+    setSelection({ kind: "hominid", id });
+    camRef.current.x = h.x;
+    camRef.current.y = h.y;
   };
 
   // Main animation & fixed-timestep simulation loop
@@ -154,6 +196,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
       }
       if (e.key === "Escape") {
         setActiveTool({ kind: "select" });
+        setBuildMenuOpen(false);
         setModal("none");
       }
     };
@@ -217,12 +260,8 @@ export function App({ sprites }: { sprites: SpriteStore }) {
         }
         const ctx = canvas.getContext("2d");
         if (ctx) {
-          const hoverRad =
-            screen === "editor"
-              ? brushRadius
-              : activeTool.kind === "zone"
-              ? 5
-              : 1;
+          const selHId = selection.kind === "hominid" ? selection.id : null;
+          const selBId = selection.kind === "building" ? selection.id : null;
           renderMapWorld(
             ctx,
             sprites,
@@ -230,9 +269,10 @@ export function App({ sprites }: { sprites: SpriteStore }) {
             camRef.current,
             screen === "game" ? simRef.current : null,
             alpha,
-            selectedHominidId,
+            selHId,
+            selBId,
             hoverTileRef.current,
-            hoverRad
+            screen === "editor" ? brushRadius : 1
           );
         }
 
@@ -262,7 +302,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [screen, sprites, activeTool, selectedHominidId, brushRadius]);
+  }, [screen, sprites, activeTool, selection, brushRadius, showMinimap]);
 
   // Apply brush in Map Editor
   const applyEditorBrush = (tx: number, ty: number) => {
@@ -295,7 +335,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
           }
         } else if (editorBrush.kind === "resource") {
           map.resources[idx] = editorBrush.value;
-          map.resourceAmounts[idx] = editorBrush.value === ResourceType.None ? 0 : 16;
+          map.resourceAmounts[idx] = editorBrush.value === ResourceType.None ? 0 : 36;
         }
       }
     }
@@ -327,26 +367,41 @@ export function App({ sprites }: { sprites: SpriteStore }) {
     if (!sim) return;
 
     if (activeTool.kind === "build") {
-      sim.placeBuilding(activeTool.building, tx, ty);
-      setHudTick((t) => t + 1);
-    } else if (activeTool.kind === "zone") {
-      sim.addWorkZone(activeTool.zone, tx, ty, 5);
-      setHudTick((t) => t + 1);
-    } else if (activeTool.kind === "erase_zone") {
-      sim.removeWorkZoneAt(tx, ty);
-      setHudTick((t) => t + 1);
-    } else {
-      // Select nearest hominid within 1.4 tiles
-      let closest: number | null = null;
-      let bestDist = 1.4;
-      for (const h of sim.hominids) {
-        const d = Math.hypot(h.x - tx, h.y - ty);
-        if (d < bestDist) {
-          bestDist = d;
-          closest = h.id;
-        }
+      if (sim.placeBuilding(activeTool.building, tx, ty)) {
+        const placed = sim.buildings[sim.buildings.length - 1];
+        if (placed) setSelection({ kind: "building", id: placed.id });
       }
-      setSelectedHominidId(closest);
+      setHudTick((t) => t + 1);
+      return;
+    }
+
+    // 1. Try selecting nearest hominid within 1.25 tiles
+    let closestId: number | null = null;
+    let bestDist = 1.25;
+    for (const h of sim.hominids) {
+      const d = Math.hypot(h.x - tx, h.y - ty);
+      if (d < bestDist) {
+        bestDist = d;
+        closestId = h.id;
+      }
+    }
+    if (closestId !== null) {
+      setSelection({ kind: "hominid", id: closestId });
+      return;
+    }
+
+    // 2. Try selecting a building or blueprint on that tile
+    const bldg = sim.buildings.find((b) => b.x === tx && b.y === ty);
+    if (bldg) {
+      setSelection({ kind: "building", id: bldg.id });
+      return;
+    }
+
+    // 3. Otherwise inspect the resource/terrain tile
+    if (tx >= 0 && ty >= 0 && tx < sim.map.width && ty < sim.map.height) {
+      setSelection({ kind: "tile", x: tx, y: ty });
+    } else {
+      setSelection({ kind: "none" });
     }
   };
 
@@ -425,7 +480,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
           <div>
             <h1>OLDOWAN</h1>
             <p class="subtitle">
-              Prehistoric Village Management Simulation · <em>Homo erectus</em> Era MVP · AGPLv3
+              Prehistoric Tribal Simulation · <em>Homo erectus</em> Era · AGPLv3
             </p>
           </div>
           <div class="header-actions">
@@ -535,12 +590,37 @@ export function App({ sprites }: { sprites: SpriteStore }) {
             </div>
           </section>
 
-          {/* Right: Map Selection & Launch */}
+          {/* Right: Residence Rule, Map Selection & Launch */}
           <section class="panel">
             <div class="panel-head">
-              <h2>2. Choose Environment & Survival Profile</h2>
+              <h2>2. Kinship Custom & Environment</h2>
             </div>
 
+            <h3>Band Residence & Exogamy</h3>
+            <div class="quirks-grid" style="margin-bottom: 12px">
+              <button
+                class={`quirk-card ${residenceRule === "patrilocal" ? "active" : ""}`}
+                onClick={() => setResidenceRule("patrilocal")}
+              >
+                <div class="quirk-top">
+                  <strong>Patrilocal</strong>
+                  <span>♂ Stay</span>
+                </div>
+                <p>Sons remain with the natal band; daughters disperse at adulthood and unrelated females join from outside bands.</p>
+              </button>
+              <button
+                class={`quirk-card ${residenceRule === "matrilocal" ? "active" : ""}`}
+                onClick={() => setResidenceRule("matrilocal")}
+              >
+                <div class="quirk-top">
+                  <strong>Matrilocal</strong>
+                  <span>♀ Stay</span>
+                </div>
+                <p>Daughters remain with the natal band; sons disperse at adulthood and unrelated males join from outside bands.</p>
+              </button>
+            </div>
+
+            <h3>Environment & Survival Profile</h3>
             <div class="preset-list">
               {Object.entries(MAP_PRESETS).map(([key, preset]) => (
                 <div
@@ -558,8 +638,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
                   <p class="muted">
                     {preset.width}×{preset.height} · Base {preset.survival.baseTempC}°C (±
                     {preset.survival.seasonalSwingC}°C) · Predators{" "}
-                    {Math.round(preset.survival.predatorIntensity * 100)}% · Rivals:{" "}
-                    {preset.survival.rivalBands.enabled ? preset.survival.rivalBands.count : "None (Solitaire)"}
+                    {Math.round(preset.survival.predatorIntensity * 100)}%
                   </p>
                 </div>
               ))}
@@ -581,11 +660,14 @@ export function App({ sprites }: { sprites: SpriteStore }) {
                 class="btn"
                 onClick={async () => {
                   const raw = await pickJsonFile<SerializedSimulation>();
-                  if (raw && raw.version === 1) {
+                  if (raw && raw.version === 2) {
                     const sim = Simulation.deserialize(raw);
                     simRef.current = sim;
                     camRef.current = { x: sim.map.startX, y: sim.map.startY, zoom: 1.4 };
+                    setSelection({ kind: "none" });
                     setScreen("game");
+                  } else {
+                    alert("Incompatible or invalid save file (requires v2 save).");
                   }
                 }}
               >
@@ -706,7 +788,7 @@ export function App({ sprites }: { sprites: SpriteStore }) {
               >
                 <option value="savanna">Savanna</option>
                 <option value="highland">Highland Woodland</option>
-                <option value="arctic">Arctic (High-Stakes Solitaire)</option>
+                <option value="arctic">Arctic (Solitaire)</option>
               </select>
             </label>
             <label class="field">
@@ -744,22 +826,6 @@ export function App({ sprites }: { sprites: SpriteStore }) {
                   editorMapRef.current.survival.predatorIntensity = val;
                 }}
               />
-            </label>
-            <label class="checkbox-row">
-              <input
-                type="checkbox"
-                checked={editorParams.survival.rivalBands.enabled}
-                onChange={(e) => {
-                  const enabled = (e.target as HTMLInputElement).checked;
-                  const rivalBands = { enabled, count: enabled ? 2 : 0, aggression: enabled ? 0.5 : 0 };
-                  setEditorParams({
-                    ...editorParams,
-                    survival: { ...editorParams.survival, rivalBands },
-                  });
-                  editorMapRef.current.survival.rivalBands = rivalBands;
-                }}
-              />
-              <span>Enable Rival Hominid Bands</span>
             </label>
 
             <h3>Brush (Radius: {brushRadius})</h3>
@@ -801,29 +867,54 @@ export function App({ sprites }: { sprites: SpriteStore }) {
     );
   }
 
-  // --- SCREEN 3: GAME RTS HUD ---
+  // --- SCREEN 3: RIMWORLD-STYLE TRIBAL HUD ---
   const sim = simRef.current!;
-  const selectedHominid = sim.hominids.find((h) => h.id === selectedHominidId) ?? null;
+  const demo = sim.getDemographics();
   const capstonesDone = CAPSTONE_TECHS.filter((t) => sim.unlockedTechs.has(t)).length;
+
+  const selectedHominid =
+    selection.kind === "hominid"
+      ? sim.hominids.find((h) => h.id === selection.id) ?? null
+      : null;
+  const selectedBuilding =
+    selection.kind === "building"
+      ? sim.buildings.find((b) => b.id === selection.id) ?? null
+      : null;
 
   return (
     <div class="viewport-shell">
-      {/* Top RTS Resource & Clock Bar */}
+      {/* Slim Top Food, Demographics & Clock Bar */}
       <header class="top-bar">
         <div class="res-strip">
-          <span title="Raw + Cooked + Dried Food">🍖 {sim.getTotalFood()}</span>
-          <span title="Stored Water">💧 {Math.floor(sim.stockpile.water)}</span>
-          <span title="Wood">🪵 {Math.floor(sim.stockpile.wood)}</span>
-          <span title="Flint">🪨 {Math.floor(sim.stockpile.flint)}</span>
-          <span title="Hides">🧥 {Math.floor(sim.stockpile.hides)}</span>
-          <span title="Tools (Axes / Spears)">🪓 {sim.stockpile.handaxes} / 🔱 {sim.stockpile.spears}</span>
-          <span title="Population / Shelter Cap">👥 {sim.hominids.length}</span>
+          <span
+            title={`Raw: ${Math.floor(sim.stockpile.rawFood)} · Cooked: ${Math.floor(
+              sim.stockpile.cookedFood
+            )} · Dried: ${Math.floor(sim.stockpile.driedMeat)}`}
+          >
+            🍖 {sim.getTotalFood()}
+            <span class="muted" style="font-size: 11px; margin-left: 4px">
+              ({Math.floor(sim.stockpile.rawFood)}r / {Math.floor(sim.stockpile.cookedFood)}c
+              {sim.stockpile.driedMeat > 0 ? ` / ${Math.floor(sim.stockpile.driedMeat)}d` : ""})
+            </span>
+          </span>
+          <span title="Adult Males / Adult Females / Children">
+            👥 {sim.hominids.length}{" "}
+            <span class="muted" style="font-size: 11px">
+              (♂{demo.adultMales} ♀{demo.adultFemales}
+              {demo.children > 0 ? ` · ${demo.children}c` : ""})
+            </span>
+          </span>
+          <span title="Shelter Capacity">⛺ {sim.getTotalShelterCapacity()}</span>
           <span title="Activity Insight for Tech">✨ {Math.floor(sim.insight)}</span>
+          <span class="tag" title="Band Residence Custom">
+            {sim.residenceRule}
+          </span>
         </div>
 
         <div class="clock-strip">
-          <span>
-            Day {sim.getDayNumber()} · {sim.getSeasonName()} · {sim.getAmbientTempC()}°C
+          <span title={`Weather: ${WEATHER_DEFS[sim.weather].label} (${WEATHER_DEFS[sim.weather].tempDeltaC >= 0 ? "+" : ""}${WEATHER_DEFS[sim.weather].tempDeltaC}°C)`}>
+            Day {sim.getDayNumber()} · {sim.getSeasonName()} · {WEATHER_ICON[sim.weather]}{" "}
+            {WEATHER_DEFS[sim.weather].label} · {sim.getAmbientTempC()}°C
           </span>
           <div class="speed-group">
             {[0, 1, 2, 4].map((sp) => (
@@ -839,28 +930,42 @@ export function App({ sprites }: { sprites: SpriteStore }) {
               </button>
             ))}
           </div>
-          <button class="btn small" onClick={() => setModal(modal === "tech" ? "none" : "tech")}>
-            Tech Tree
-          </button>
-          <button class="btn small" onClick={() => setModal(modal === "jobs" ? "none" : "jobs")}>
-            Jobs
-          </button>
-          <button
-            class="btn small"
-            onClick={() => {
-              void saveAutosave(sim.serialize());
-              downloadJson(`${sim.genome.name.toLowerCase().replace(/\s+/g, "_")}_day${sim.getDayNumber()}.save.json`, sim.serialize());
-            }}
-          >
-            Save
-          </button>
-          <button class="btn small" onClick={() => setScreen("setup")}>
-            Menu
-          </button>
         </div>
       </header>
 
-      {/* Main Canvas Viewport + Floating Alerts */}
+      {/* RimWorld-style Top Band Member Strip */}
+      <div class="band-strip">
+        {sim.hominids.map((h) => {
+          const isSel = selection.kind === "hominid" && selection.id === h.id;
+          return (
+            <button
+              key={h.id}
+              class={`band-pill ${isSel ? "active" : ""} ${h.lifeStage === "child" ? "child" : ""}`}
+              onClick={() => focusHominid(h.id)}
+            >
+              <div class="band-pill-top">
+                <span>
+                  {h.name} {h.sex === "male" ? "♂" : "♀"}
+                </span>
+                <span class="muted" style="font-size: 10px">
+                  {h.lifeStage === "child" ? `${Math.floor(h.ageYears)}y` : h.tool !== "none" ? (h.tool === "spear" ? "🔱" : "🪓") : ""}
+                </span>
+              </div>
+              <div class="band-pill-task">{h.taskLabel}</div>
+              <div class="mini-bars">
+                <div class="mini-bar-track">
+                  <div class="mini-bar-fill" style={{ width: `${h.health}%`, background: "#5cb85c" }} />
+                </div>
+                <div class="mini-bar-track">
+                  <div class="mini-bar-fill" style={{ width: `${h.hunger}%`, background: "#d9913b" }} />
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Main Canvas Viewport + Floating Overlays */}
       <div class="canvas-wrap">
         <canvas
           ref={mainCanvasRef}
@@ -901,194 +1006,487 @@ export function App({ sprites }: { sprites: SpriteStore }) {
           <div class="victory-banner">
             <strong>ERA COMPLETE — {sim.genome.name}</strong>
             <span>
-              Your band mastered the <em>Homo erectus</em> era and is ready for Evolutionary Divergence!
+              Your band mastered the <em>Homo erectus</em> era ({sim.seasonsSurvived} seasons,{" "}
+              {sim.hominids.length} members, {capstonesDone}/{CAPSTONE_TECHS.length} capstones).
             </span>
+          </div>
+        )}
+
+        {/* Contextual Inspector Card (bottom-left) */}
+        {selectedHominid && (
+          <div class="inspector-float">
+            <div class="row between">
+              <strong>
+                {selectedHominid.name} {selectedHominid.sex === "male" ? "♂" : "♀"}{" "}
+                <span class="muted" style="font-weight: 400; font-size: 12px">
+                  · {Math.floor(selectedHominid.ageYears)}y ({selectedHominid.lifeStage},{" "}
+                  {selectedHominid.origin})
+                </span>
+              </strong>
+              <button class="btn tiny" onClick={() => setSelection({ kind: "none" })}>
+                ×
+              </button>
+            </div>
+            <div class="row between" style="margin-top: 4px; font-size: 11px">
+              <span class="tag">{selectedHominid.taskLabel}</span>
+              <span class="muted">
+                Tool: <strong>{selectedHominid.tool}</strong> · Clothes:{" "}
+                <strong>
+                  {CLOTHING_DEFS[selectedHominid.clothing].label}
+                  {CLOTHING_DEFS[selectedHominid.clothing].warmthBonusC > 0
+                    ? ` (+${CLOTHING_DEFS[selectedHominid.clothing].warmthBonusC}°C)`
+                    : ""}
+                </strong>
+                {selectedHominid.carrying.kind
+                  ? ` · Carrying: ${selectedHominid.carrying.amount} ${selectedHominid.carrying.kind}`
+                  : ""}
+              </span>
+            </div>
+
+            <div class="needs-grid">
+              <NeedBar label="Food" val={selectedHominid.hunger} color="#d9913b" />
+              <NeedBar label="Water" val={selectedHominid.hydration} color="#48a9c5" />
+              <NeedBar label="Warmth" val={selectedHominid.warmth} color="#e05d44" />
+              <NeedBar label="Rest" val={selectedHominid.rest} color="#9c7ae0" />
+              <NeedBar label="Health" val={selectedHominid.health} color="#5cb85c" />
+            </div>
+
+            {/* Family Links */}
+            <div class="kin-links">
+              {selectedHominid.partnerId !== null && (
+                <span>
+                  Partner:{" "}
+                  <button
+                    class="kin-link"
+                    onClick={() => focusHominid(selectedHominid.partnerId!)}
+                  >
+                    {sim.getHominidById(selectedHominid.partnerId)?.name ?? "Deceased"}
+                  </button>
+                </span>
+              )}
+              {selectedHominid.motherId !== null && (
+                <span>
+                  Mother:{" "}
+                  <button
+                    class="kin-link"
+                    onClick={() => focusHominid(selectedHominid.motherId!)}
+                  >
+                    {sim.getHominidById(selectedHominid.motherId)?.name ?? "Deceased"}
+                  </button>
+                </span>
+              )}
+              {selectedHominid.fatherId !== null && (
+                <span>
+                  Father:{" "}
+                  <button
+                    class="kin-link"
+                    onClick={() => focusHominid(selectedHominid.fatherId!)}
+                  >
+                    {sim.getHominidById(selectedHominid.fatherId)?.name ?? "Deceased"}
+                  </button>
+                </span>
+              )}
+            </div>
+
+            {/* Quick DF Job Toggles for this individual */}
+            {selectedHominid.lifeStage === "adult" ? (
+              <div class="inline-jobs">
+                {JOB_TYPES.map((job) => (
+                  <button
+                    key={job}
+                    class={`job-chip ${selectedHominid.jobs[job] ? "on" : ""}`}
+                    onClick={() => {
+                      sim.toggleHominidJob(selectedHominid.id, job);
+                      setHudTick((t) => t + 1);
+                    }}
+                  >
+                    {selectedHominid.jobs[job] ? "✓" : "·"} {JOB_LABELS[job]}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p class="muted" style="font-size: 11px; margin: 6px 0 0">
+                Child — stays near camp until adulthood (age 14).
+              </p>
+            )}
+          </div>
+        )}
+
+        {selectedBuilding && (
+          <div class="inspector-float">
+            <div class="row between">
+              <strong>
+                {BUILDING_DEFS[selectedBuilding.type].label}{" "}
+                <span class="tag">{selectedBuilding.built ? "Built" : "Blueprint"}</span>
+              </strong>
+              <button class="btn tiny" onClick={() => setSelection({ kind: "none" })}>
+                ×
+              </button>
+            </div>
+            <p class="muted" style="font-size: 11px; margin: 5px 0">
+              {BUILDING_DEFS[selectedBuilding.type].description}
+            </p>
+            {selectedBuilding.built ? (
+              <div style="font-size: 12px">
+                {selectedBuilding.type === "hearth" && (
+                  <NeedBar label="Firewood / Twigs Fuel" val={selectedBuilding.fuel} color="#e07b39" />
+                )}
+                {BUILDING_DEFS[selectedBuilding.type].shelterSlots && (
+                  <div class="muted" style="margin-top: 4px">
+                    Shelter slots: {BUILDING_DEFS[selectedBuilding.type].shelterSlots}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div style="font-size: 12px">
+                <div class="row wrap gap" style="margin: 6px 0">
+                  {(Object.entries(selectedBuilding.required) as [MaterialType, number][]).map(
+                    ([mat, req]) => {
+                      const have = selectedBuilding.delivered[mat] ?? 0;
+                      return (
+                        <span key={mat} class="tag">
+                          {MAT_LABELS[mat]}: {have}/{req}
+                        </span>
+                      );
+                    }
+                  )}
+                </div>
+                {isBlueprintReady(selectedBuilding) ? (
+                  <NeedBar label="Construction" val={selectedBuilding.progress} color="#5cb85c" />
+                ) : (
+                  <div class="muted" style="font-size: 11px">
+                    Waiting for workers to gather & haul materials…
+                  </div>
+                )}
+                <button
+                  class="btn tiny danger"
+                  style="margin-top: 8px"
+                  onClick={() => {
+                    sim.cancelBlueprint(selectedBuilding.id);
+                    setSelection({ kind: "none" });
+                    setHudTick((t) => t + 1);
+                  }}
+                >
+                  Cancel Blueprint
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {selection.kind === "tile" && (
+          <div class="inspector-float">
+            {(() => {
+              const idx = selection.y * sim.map.width + selection.x;
+              const rt = sim.map.resources[idx] as ResourceType;
+              const amt = sim.map.resourceAmounts[idx] ?? 0;
+              const label =
+                rt === ResourceType.BerryBush
+                  ? "Berry Bush (Renewable)"
+                  : rt === ResourceType.TreeAcacia
+                  ? "Acacia Tree (Fallen Twigs)"
+                  : rt === ResourceType.TreePine
+                  ? "Pine Tree (Fallen Twigs)"
+                  : rt === ResourceType.Flint
+                  ? "Flint Outcrop"
+                  : "Wild Terrain";
+              return (
+                <>
+                  <div class="row between">
+                    <strong>{label}</strong>
+                    <button class="btn tiny" onClick={() => setSelection({ kind: "none" })}>
+                      ×
+                    </button>
+                  </div>
+                  <p class="muted" style="font-size: 12px; margin: 6px 0 0">
+                    {rt === ResourceType.BerryBush
+                      ? amt > 0
+                        ? `Ripe berries: ${amt} (regrows naturally)`
+                        : "Dormant — regrowing berries over time."
+                      : rt === ResourceType.TreeAcacia || rt === ResourceType.TreePine
+                      ? `Fallen twigs available: ${amt} (gathered without felling tree)`
+                      : rt === ResourceType.Flint
+                      ? `Flint nodules remaining: ${amt}`
+                      : "Provides woven grass & reeds for early shelters."}
+                  </p>
+                </>
+              );
+            })()}
+          </div>
+        )}
+
+        {/* Floating Build Palette */}
+        {buildMenuOpen && (
+          <div class="build-palette">
+            {Object.values(BUILDING_DEFS).map((b) => {
+              const locked = b.requiredTech && !sim.unlockedTechs.has(b.requiredTech);
+              const isAct = activeTool.kind === "build" && activeTool.building === b.type;
+              const costStr = (Object.entries(b.materials) as [MaterialType, number][])
+                .map(([m, n]) => `${n} ${MAT_LABELS[m]}`)
+                .join(" · ");
+              return (
+                <button
+                  key={b.type}
+                  class={`cmd-btn ${isAct ? "active" : ""}`}
+                  disabled={Boolean(locked)}
+                  onClick={() => setActiveTool({ kind: "build", building: b.type })}
+                  title={locked ? `Requires tech: ${b.requiredTech}` : b.description}
+                >
+                  <strong>{b.label}</strong>
+                  <span class="muted">{costStr}</span>
+                </button>
+              );
+            })}
+            <button
+              class="cmd-btn"
+              onClick={() => {
+                setActiveTool({ kind: "select" });
+                setBuildMenuOpen(false);
+              }}
+            >
+              <strong>Done</strong>
+              <span class="muted">Esc</span>
+            </button>
+          </div>
+        )}
+
+        {/* Optional Corner Minimap */}
+        {showMinimap && (
+          <div class="minimap-float">
+            <canvas
+              ref={minimapCanvasRef}
+              width={148}
+              height={148}
+              onClick={handleMinimapClick}
+            />
           </div>
         )}
       </div>
 
-      {/* Bottom Classic RTS Command Bar */}
-      <footer class="bottom-hud">
-        {/* Bottom-Left Minimap */}
-        <div class="hud-minimap">
-          <canvas
-            ref={minimapCanvasRef}
-            width={160}
-            height={160}
-            onClick={handleMinimapClick}
-          />
+      {/* Slim RimWorld-style Bottom Action Bar */}
+      <footer class="bottom-toolbar">
+        <div class="row gap">
+          <button
+            class={`btn small ${buildMenuOpen ? "primary" : ""}`}
+            onClick={() => {
+              const next = !buildMenuOpen;
+              setBuildMenuOpen(next);
+              if (!next) setActiveTool({ kind: "select" });
+            }}
+          >
+            Build Projects
+          </button>
+          <button
+            class={`btn small ${modal === "jobs" ? "primary" : ""}`}
+            onClick={() => setModal(modal === "jobs" ? "none" : "jobs")}
+          >
+            Jobs Matrix
+          </button>
+          <button
+            class={`btn small ${modal === "families" ? "primary" : ""}`}
+            onClick={() => setModal(modal === "families" ? "none" : "families")}
+          >
+            Band & Families
+          </button>
+          <button
+            class={`btn small ${modal === "tech" ? "primary" : ""}`}
+            onClick={() => setModal(modal === "tech" ? "none" : "tech")}
+          >
+            Tech ({capstonesDone}/{CAPSTONE_TECHS.length} ★)
+          </button>
         </div>
 
-        {/* Bottom-Center Inspector */}
-        <div class="hud-inspector">
-          {selectedHominid ? (
-            <div>
-              <div class="row between">
-                <strong>
-                  {selectedHominid.name} ({sim.genome.name})
-                </strong>
-                <span class="tag">{selectedHominid.taskLabel}</span>
-              </div>
-              <div class="needs-grid">
-                <NeedBar label="Hunger" val={selectedHominid.hunger} color="#d9913b" />
-                <NeedBar label="Water" val={selectedHominid.hydration} color="#48a9c5" />
-                <NeedBar label="Warmth" val={selectedHominid.warmth} color="#e05d44" />
-                <NeedBar label="Rest" val={selectedHominid.rest} color="#9c7ae0" />
-                <NeedBar label="Health" val={selectedHominid.health} color="#5cb85c" />
-              </div>
-              <div class="muted" style="font-size: 12px; margin-top: 6px">
-                Tool: <strong>{selectedHominid.tool}</strong> · Hide Wrap:{" "}
-                <strong>{selectedHominid.hasHide ? "Yes" : "No"}</strong> · Age:{" "}
-                {selectedHominid.ageYears}y
-              </div>
-            </div>
-          ) : (
-            <div>
-              <strong>{sim.genome.name} — Era Milestones</strong>
-              <ul class="milestone-list">
-                <li>
-                  Seasons Survived: {sim.seasonsSurvived} / {sim.map.victory.seasonsToSurvive}
-                </li>
-                <li>
-                  Population: {sim.hominids.length} / {sim.map.victory.targetPopulation}
-                </li>
-                <li>
-                  Capstone Techs: {capstonesDone} / {CAPSTONE_TECHS.length}
-                </li>
-              </ul>
-              <p class="muted" style="font-size: 11px">
-                Click a hominid to inspect · Right-drag or WASD to pan · Space to pause
-              </p>
-            </div>
+        <div class="row gap">
+          {activeTool.kind === "build" && (
+            <span class="tag">
+              Placing {BUILDING_DEFS[activeTool.building].label} (click ground, Esc to cancel)
+            </span>
           )}
-        </div>
-
-        {/* Bottom-Right Build / Zones / Limits Grid */}
-        <div class="hud-commands">
-          <div class="tab-strip">
-            <button
-              class={`btn tiny ${commandTab === "build" ? "primary" : ""}`}
-              onClick={() => setCommandTab("build")}
-            >
-              Build
-            </button>
-            <button
-              class={`btn tiny ${commandTab === "zones" ? "primary" : ""}`}
-              onClick={() => setCommandTab("zones")}
-            >
-              Zones
-            </button>
-            <button
-              class={`btn tiny ${commandTab === "limits" ? "primary" : ""}`}
-              onClick={() => setCommandTab("limits")}
-            >
-              Limits
-            </button>
-            <button
-              class={`btn tiny ${activeTool.kind === "select" ? "primary" : ""}`}
-              onClick={() => setActiveTool({ kind: "select" })}
-            >
-              Select
-            </button>
-          </div>
-
-          {commandTab === "build" && (
-            <div class="cmd-grid">
-              {Object.values(BUILDING_DEFS).map((b) => {
-                const locked = b.requiredTech && !sim.unlockedTechs.has(b.requiredTech);
-                const isAct = activeTool.kind === "build" && activeTool.building === b.type;
-                return (
-                  <button
-                    key={b.type}
-                    class={`cmd-btn ${isAct ? "active" : ""}`}
-                    disabled={Boolean(locked)}
-                    onClick={() => setActiveTool({ kind: "build", building: b.type })}
-                    title={locked ? `Requires tech: ${b.requiredTech}` : b.label}
-                  >
-                    <strong>{b.label}</strong>
-                    <span>
-                      {b.woodCost ? `🪵${b.woodCost} ` : ""}
-                      {b.flintCost ? `🪨${b.flintCost} ` : ""}
-                      {b.hideCost ? `🧥${b.hideCost}` : ""}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {commandTab === "zones" && (
-            <div class="cmd-grid">
-              {(["forage", "wood", "flint", "hunt"] as WorkZoneType[]).map((z) => {
-                const isAct = activeTool.kind === "zone" && activeTool.zone === z;
-                return (
-                  <button
-                    key={z}
-                    class={`cmd-btn ${isAct ? "active" : ""}`}
-                    onClick={() => setActiveTool({ kind: "zone", zone: z })}
-                  >
-                    <strong>Paint {z}</strong>
-                    <span>Radius 5</span>
-                  </button>
-                );
-              })}
-              <button
-                class={`cmd-btn ${activeTool.kind === "erase_zone" ? "active" : ""}`}
-                onClick={() => setActiveTool({ kind: "erase_zone" })}
-              >
-                <strong>Erase Zone</strong>
-                <span>Click zone</span>
-              </button>
-            </div>
-          )}
-
-          {commandTab === "limits" && (
-            <div class="limits-list">
-              <label class="row between">
-                <span>Handaxes / Adult: {sim.limits.handaxesPerAdult}</span>
-                <input
-                  type="range"
-                  min="0"
-                  max="2"
-                  step="1"
-                  value={sim.limits.handaxesPerAdult}
-                  onInput={(e) => {
-                    sim.limits.handaxesPerAdult = Number((e.target as HTMLInputElement).value);
-                    setHudTick((t) => t + 1);
-                  }}
-                />
-              </label>
-              <label class="row between">
-                <span>Spears Target: {sim.limits.spearsTarget}</span>
-                <input
-                  type="range"
-                  min="0"
-                  max="20"
-                  value={sim.limits.spearsTarget}
-                  onInput={(e) => {
-                    sim.limits.spearsTarget = Number((e.target as HTMLInputElement).value);
-                    setHudTick((t) => t + 1);
-                  }}
-                />
-              </label>
-              <label class="row between">
-                <span>Dried Meat Limit: {sim.limits.driedMeatTarget}</span>
-                <input
-                  type="range"
-                  min="0"
-                  max="80"
-                  step="5"
-                  value={sim.limits.driedMeatTarget}
-                  onInput={(e) => {
-                    sim.limits.driedMeatTarget = Number((e.target as HTMLInputElement).value);
-                    setHudTick((t) => t + 1);
-                  }}
-                />
-              </label>
-            </div>
-          )}
+          <button class="btn small" onClick={() => setShowMinimap((v) => !v)}>
+            {showMinimap ? "Hide Map" : "Show Map"}
+          </button>
+          <button
+            class="btn small"
+            onClick={() => {
+              void saveAutosave(sim.serialize());
+              downloadJson(
+                `${sim.genome.name.toLowerCase().replace(/\s+/g, "_")}_day${sim.getDayNumber()}.save.json`,
+                sim.serialize()
+              );
+            }}
+          >
+            Save
+          </button>
+          <button class="btn small" onClick={() => setScreen("setup")}>
+            Menu
+          </button>
         </div>
       </footer>
+
+      {/* DF-Style Jobs Matrix Modal */}
+      {modal === "jobs" && (
+        <div class="modal-backdrop" onClick={() => setModal("none")}>
+          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div class="panel-head">
+              <div>
+                <h2>Band Jobs Matrix (Dwarf Fortress Style)</h2>
+                <p class="muted" style="font-size: 12px; margin: 3px 0 0">
+                  Males hunt automatically; females forage automatically. Toggle any individual or column freely.
+                </p>
+              </div>
+              <div class="row gap">
+                <button
+                  class="btn small"
+                  onClick={() => {
+                    for (const h of sim.hominids) {
+                      h.jobs = defaultJobsFor(h.sex, h.lifeStage);
+                    }
+                    setHudTick((v) => v + 1);
+                  }}
+                >
+                  Reset Defaults
+                </button>
+                <button class="btn small" onClick={() => setModal("none")}>
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <table class="jobs-table">
+              <thead>
+                <tr>
+                  <th style="text-align: left">Member</th>
+                  <th>Sex / Age</th>
+                  {JOB_TYPES.map((job) => (
+                    <th key={job}>
+                      <div>{JOB_LABELS[job]}</div>
+                      <div class="row gap" style="justify-content: center; margin-top: 3px">
+                        <button
+                          class="btn tiny"
+                          title={`Enable ${JOB_LABELS[job]} for all adults`}
+                          onClick={() => {
+                            sim.setJobForFilter(job, true);
+                            setHudTick((v) => v + 1);
+                          }}
+                        >
+                          All
+                        </button>
+                        <button
+                          class="btn tiny"
+                          title={`Disable ${JOB_LABELS[job]} for all adults`}
+                          onClick={() => {
+                            sim.setJobForFilter(job, false);
+                            setHudTick((v) => v + 1);
+                          }}
+                        >
+                          Off
+                        </button>
+                      </div>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sim.hominids.map((h) => (
+                  <tr key={h.id}>
+                    <td class="name-cell">
+                      <button
+                        class="kin-link"
+                        onClick={() => {
+                          focusHominid(h.id);
+                          setModal("none");
+                        }}
+                      >
+                        {h.name}
+                      </button>
+                    </td>
+                    <td>
+                      {h.sex === "male" ? "♂" : "♀"} {Math.floor(h.ageYears)}y
+                      {h.lifeStage === "child" ? " (child)" : ""}
+                    </td>
+                    {JOB_TYPES.map((job) => (
+                      <td key={job}>
+                        <button
+                          class={`df-toggle ${h.jobs[job] ? "on" : ""}`}
+                          disabled={h.lifeStage === "child"}
+                          onClick={() => {
+                            sim.toggleHominidJob(h.id, job);
+                            setHudTick((v) => v + 1);
+                          }}
+                        >
+                          {h.jobs[job] ? "✓" : "—"}
+                        </button>
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Band & Families Lineage Modal */}
+      {modal === "families" && (
+        <div class="modal-backdrop" onClick={() => setModal("none")}>
+          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div class="panel-head">
+              <div>
+                <h2>Band Lineage & Kinship ({sim.residenceRule})</h2>
+                <p class="muted" style="font-size: 12px; margin: 3px 0 0">
+                  {sim.residenceRule === "patrilocal"
+                    ? "Patrilocal: natal daughters disperse upon maturity; unrelated females join from neighboring bands."
+                    : "Matrilocal: natal sons disperse upon maturity; unrelated males join from neighboring bands."}{" "}
+                  Births depend on fertile adult females (requiring ≥1 adult male).
+                </p>
+              </div>
+              <button class="btn small" onClick={() => setModal("none")}>
+                Close
+              </button>
+            </div>
+
+            <div class="family-grid">
+              {sim.hominids.map((h) => {
+                const partner = sim.getHominidById(h.partnerId);
+                const mother = sim.getHominidById(h.motherId);
+                const father = sim.getHominidById(h.fatherId);
+                const kids = sim.hominids.filter((c) => c.motherId === h.id || c.fatherId === h.id);
+                return (
+                  <div class="family-card" key={h.id}>
+                    <div class="row between">
+                      <strong>
+                        <button
+                          class="kin-link"
+                          style="font-size: 13px"
+                          onClick={() => {
+                            focusHominid(h.id);
+                            setModal("none");
+                          }}
+                        >
+                          {h.name} {h.sex === "male" ? "♂" : "♀"}
+                        </button>
+                      </strong>
+                      <span class="tag">
+                        {Math.floor(h.ageYears)}y · {h.origin}
+                      </span>
+                    </div>
+                    <div class="muted" style="margin-top: 4px; line-height: 1.5">
+                      <div>Partner: {partner ? partner.name : "Unpaired"}</div>
+                      <div>
+                        Parents: {mother ? mother.name : "Founder/Outside"} &{" "}
+                        {father ? father.name : "Founder/Outside"}
+                      </div>
+                      {kids.length > 0 && (
+                        <div>Children: {kids.map((k) => k.name).join(", ")}</div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Tech Tree Modal */}
       {modal === "tech" && (
@@ -1129,39 +1527,6 @@ export function App({ sprites }: { sprites: SpriteStore }) {
                 );
               })}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Job Priorities Modal */}
-      {modal === "jobs" && (
-        <div class="modal-backdrop" onClick={() => setModal("none")}>
-          <div class="modal-card narrow" onClick={(e) => e.stopPropagation()}>
-            <div class="panel-head">
-              <h2>Band Job Priorities (0 = Off, 4 = Urgent)</h2>
-              <button class="btn small" onClick={() => setModal("none")}>
-                Close
-              </button>
-            </div>
-            {(Object.keys(sim.priorities) as JobCategory[]).map((job) => (
-              <div class="row between" style="margin: 8px 0" key={job}>
-                <strong style="text-transform: capitalize">{job}</strong>
-                <div class="row gap">
-                  {[0, 1, 2, 3, 4].map((p) => (
-                    <button
-                      key={p}
-                      class={`btn tiny ${sim.priorities[job] === p ? "primary" : ""}`}
-                      onClick={() => {
-                        sim.priorities[job] = p;
-                        setHudTick((v) => v + 1);
-                      }}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
           </div>
         </div>
       )}

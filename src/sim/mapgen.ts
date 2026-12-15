@@ -242,20 +242,20 @@ export function generateMap(params: MapGenParams): MapData {
         const r = rng.next();
         if (t === TerrainType.Rock && r < params.flintDensity * 5) {
           resources[idx] = ResourceType.Flint;
-          resourceAmounts[idx] = rng.int(12, 24);
+          resourceAmounts[idx] = rng.int(40, 65);
         } else if (r < params.flintDensity) {
           resources[idx] = ResourceType.Flint;
-          resourceAmounts[idx] = rng.int(8, 16);
+          resourceAmounts[idx] = rng.int(30, 50);
         } else if (r < params.flintDensity + params.berryDensity && t !== TerrainType.Rock && t !== TerrainType.Mud) {
           resources[idx] = ResourceType.BerryBush;
-          resourceAmounts[idx] = rng.int(10, 20);
+          resourceAmounts[idx] = rng.int(28, 42);
         } else if (
           r < params.flintDensity + params.berryDensity + params.treeDensity &&
           t !== TerrainType.Rock
         ) {
           resources[idx] =
             biome === "savanna" ? ResourceType.TreeAcacia : ResourceType.TreePine;
-          resourceAmounts[idx] = rng.int(12, 22);
+          resourceAmounts[idx] = rng.int(30, 48);
         }
       }
     }
@@ -315,17 +315,17 @@ export function generateMap(params: MapGenParams): MapData {
       }
     }
   };
-  guaranteeNear(ResourceType.BerryBush, 18, [
+  guaranteeNear(ResourceType.BerryBush, 36, [
     [3, 1],
     [-3, 2],
   ]);
-  guaranteeNear(ResourceType.Flint, 16, [
+  guaranteeNear(ResourceType.Flint, 40, [
     [2, -3],
     [-2, -3],
   ]);
   guaranteeNear(
     biome === "savanna" ? ResourceType.TreeAcacia : ResourceType.TreePine,
-    18,
+    40,
     [
       [3, -2],
       [-4, -1],
